@@ -35,3 +35,6 @@ _chk*.js
 Thumbs.db
 .idea/
 .vscode/
+
+# 初始数据快照（含学员姓名/手机号，私有信息，不进公开仓库）
+supabase-initial-data.json
