@@ -1,0 +1,37 @@
+# 隐私 / 凭据
+*.key
+*.pem
+config.json
+supabase-config.json
+.env
+
+# 运行数据（各设备各自生成，不进仓库）
+data.db
+data.db.*
+*.sqlite
+*.sqlite3
+*.db-journal
+
+# 第三方二进制（55MB，用不到就从官网下）
+cloudflared.exe
+
+# Python
+__pycache__/
+*.pyc
+
+# 测试与临时产物
+_testrun/
+_check.js
+_chk*.js
+*.bak
+*.bak-*
+
+# 截图（设计过程留档，非源码；如需版本化可自行移除本行）
+*.png
+!logo.png
+
+# 系统与编辑器
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
