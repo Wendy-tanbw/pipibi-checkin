@@ -92,6 +92,7 @@ Supabase **不再由浏览器直连**。它只作为可选的服务端存储，�
 - `security_check.js`：API 层鉴权、越权、密码哈希（12/12 通过）
 - `security_ui_check.js`：浏览器登录与角色数据隔离（10/10 通过）
 - `export_sec_check.js`：导出功能在新鉴权下不回归（8/8 通过）
+- `security_write_check.js`：合法写入与越权写入的分界（4/4 通过）
 
 运行前需启动隔离实例：
 
