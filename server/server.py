@@ -428,6 +428,21 @@ class Handler(BaseHTTPRequestHandler):
         if role not in ('admin', 'teacher', 'student'):
             conn.close()
             return self._json({'ok': False, 'error': 'forbidden'}, 403)
+        if path == '/api/password':
+            # 修改密码只在服务端完成：旧密码哈希校验，新密码哈希入库
+            old, new = data.get('old'), data.get('new')
+            if not new or str(new) == '':
+                conn.close()
+                return self._json({'ok': False, 'error': 'new password required'}, 400)
+            row = c.execute('SELECT password FROM users WHERE id=?', (ident.get('uid'),)).fetchone()
+            ok, _ = verify_password(row['password'], old) if row else (False, False)
+            if not ok:
+                conn.close()
+                return self._json({'ok': False, 'error': 'invalid credentials'}, 401)
+            c.execute('UPDATE users SET password=? WHERE id=?',
+                      (hash_password(new), ident.get('uid')))
+            conn.commit(); conn.close()
+            return self._json({'ok': True})
         if path == '/api/sync':
             # CAS 条件写入：base_ts 必须等于当前 rev，否则说明别的设备刚写过，
             # 拒绝覆盖并返回冲突，让前端重新拉取→三方合并→重试，绝不整库覆盖别人

@@ -3316,32 +3316,59 @@ const Cloud = {
         }
         return false;
     },
+    /* 带硬超时的 fetch：公网偶发慢响应（包括响应体挂起）不能让登录永久卡住 */
+    async fetchJSON(url, opts, timeoutMs) {
+        const ms = timeoutMs || 15000;
+        const ctl = new AbortController();
+        const work = (async () => {
+            const r = await fetch(url, Object.assign({ signal: ctl.signal }, opts || {}));
+            const j = await r.json();
+            return { status: r.status, json: j, ok: r.ok };
+        })();
+        const timeout = new Promise((_, reject) => {
+            setTimeout(() => { ctl.abort(); reject(new Error('timeout')); }, ms);
+        });
+        try {
+            return await Promise.race([work, timeout]);
+        } finally {
+            ctl.abort();
+        }
+    },
     async ping() {
         this.lastError = '';
         if (!this.token) return false;
         try {
-            const r = await fetch(this.api('/api/ping'));
-            const j = await r.json();
-            return !!(j && j.ok);
+            const r = await this.fetchJSON(this.api('/api/ping'), null, 12000);
+            return !!(r.json && r.json.ok);
         } catch (e) {
-            this.lastError = (e && e.message) ? e.message : '无法连接服务器';
+            this.lastError = (e && e.name === 'AbortError') ? '连接超时' : ((e && e.message) ? e.message : '无法连接服务器');
             return false;
         }
     },
     async login(account, password) {
         try {
-            const r = await fetch(this.apiBase + '/api/login', {
+            const r = await this.fetchJSON(this.apiBase + '/api/login', {
                 method: 'POST', headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ account, password })
-            });
-            const j = await r.json();
+            }, 15000);
+            const j = r.json;
             if (j && j.ok && j.token) {
                 this.token = j.token;
                 try { localStorage.setItem(this.TOKEN_KEY, this.token); } catch (e) {}
                 return { ok: true, role: j.role, user: j.user || {} };
             }
             return { ok: false, error: (j && j.error) || '账号或密码错误' };
-        } catch (e) { return { ok: false, error: '无法连接服务器，请检查后端地址' }; }
+        } catch (e) { return { ok: false, error: (e && e.name === 'AbortError') ? '连接超时，请稍后重试' : '无法连接服务器，请检查后端地址' }; }
+    },
+    async changePassword(oldPw, newPw) {
+        try {
+            const r = await this.fetchJSON(this.api('/api/password'), {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ old: oldPw, new: newPw })
+            }, 15000);
+            const j = r.json;
+            return { ok: !!(j && j.ok), error: (j && j.error) || '' };
+        } catch (e) { return { ok: false, error: '无法连接服务器' }; }
     },
     logout() {
         const t = this.token;
@@ -3357,8 +3384,8 @@ const Cloud = {
     async pullRaw() {
         if (!this.token) return null;
         try {
-            const r = await fetch(this.api('/api/snapshot'));
-            const j = await r.json();
+            const r = await this.fetchJSON(this.api('/api/snapshot'), null, 15000);
+            const j = r.json;
             if (!j || !j.ok || !j.data) return null;
             const d = j.data;
             const db = {
@@ -3395,7 +3422,10 @@ const Cloud = {
     adoptSnapshot(snap, fresh) {
         if (!snap || !snap.db) return false;
         if (fresh) {
-            Store.db = Object.assign({}, snap.db, { session: null });
+            /* 保留当前登录会话：服务端快照里 session 恒为 null，
+               直接采用会把手刚登录的身份清掉，页面退回登录页 */
+            const curSession = Store.db ? Store.db.session : null;
+            Store.db = Object.assign({}, snap.db, { session: curSession || null });
             try { localStorage.setItem(Store.KEY, JSON.stringify(Store.db)); } catch (e) {}
         } else {
             const saved = this.loadBase();
@@ -3484,17 +3514,19 @@ const Cloud = {
             (db.students || []).map(u => Object.assign({}, u, { role: 'student' }))
         );
         const classes = (db.classes || []).map((c, i) => ({ id: c.id, name: c.name, teacherId: c.teacherId || '', assistantId: c.assistantId || '', curriculumId: c.curriculumId || 'C1', classroom: c.classroom || '', course: parseCourse(c.course), sort: i }));
-        const r = await fetch(this.api('/api/sync'), {
-            method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ base_ts: expectedTs == null ? null : expectedTs, users, classes,
-                records: db.records || [], notices: db.notices || [],
-                growthPosts: db.growthPosts || [], albums: db.albums || [],
-                lessonBuys: db.lessonBuys || [],
-                settings: db.settings || { referralGiftPer: 2 } })
-        });
-        if (!r.ok) return false;                       // 409 冲突：交给 push() 重新合并重试
-        let j = null; try { j = await r.json(); } catch (e) {}
-        return (j && j.ok) ? (Number(j.ts) || now) : false;
+        try {
+            const r = await this.fetchJSON(this.api('/api/sync'), {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ base_ts: expectedTs == null ? null : expectedTs, users, classes,
+                    records: db.records || [], notices: db.notices || [],
+                    growthPosts: db.growthPosts || [], albums: db.albums || [],
+                    lessonBuys: db.lessonBuys || [],
+                    settings: db.settings || { referralGiftPer: 2 } })
+            }, 15000);
+            if (!r.ok) return false;                   // 409 冲突：交给 push() 重新合并重试
+            const j = r.json;
+            return (j && j.ok) ? (Number(j.ts) || now) : false;
+        } catch (e) { return false; }
     },
     /* 推送：拉远端 → 三方合并 → 条件写回；被抢先就重试，绝不整库覆盖别人 */
     async push() {
@@ -4227,9 +4259,7 @@ async function doLogin() {
         /* 密码只在服务端校验：浏览器拿不到密码库，前端无法绕过 */
         const res = await Cloud.login(account, pw);
         if (!res || !res.ok) { showLoginError((res && res.error) || '账号或密码错误'); return; }
-        /* 登录后直接用服务端按角色过滤的快照替换本地，避免本地残留越权数据 */
-        const snap = await Cloud.pullRaw();
-        if (snap) Cloud.adoptSnapshot(snap, true);
+        /* 先把登录状态落定，避免拉数据时卡住导致按钮一直「登录中…」 */
         let user = res.user;
         if (!user || !user.id) {
             const local = Store.findUserAny(account);
@@ -4237,6 +4267,10 @@ async function doLogin() {
         }
         Store.login(res.role, user);
         enterApp();
+        /* 数据后台拉取：新设备首次登录后自动补齐服务端快照，不阻断进入界面 */
+        Cloud.pullRaw().then(snap => {
+            if (snap) { Cloud.adoptSnapshot(snap, true); updateCloudBanner(); }
+        }).catch(() => {});
     } catch (e) {
         showLoginError('登录失败：' + ((e && e.message) || '网络错误'));
     } finally {
@@ -8747,21 +8781,20 @@ function setDefaultClass(v) {
     toast(I18n.lang === 'en' ? 'Default class updated' : '默认班级已更新');
 }
 function toggleLanguageFromSettings() { I18n.toggle(); }
-function openChangePassword() {
+async function openChangePassword() {
     const en = I18n.lang === 'en';
-    const s = Store.session();
-    if (!s) { toast(en ? 'Please sign in first' : '请先登录'); return; }
-    const u = Store.userList(s.role).find(x => x.id === s.id);
-    if (!u) { toast(en ? 'Account not found' : '账号不存在'); return; }
+    if (!Store.session()) { toast(en ? 'Please sign in first' : '请先登录'); return; }
     formModal(en ? 'Change Password' : '修改密码', [
         { key: 'old', label: en ? 'Current password' : '当前密码', type: 'password', required: true },
         { key: 'pwd', label: en ? 'New password' : '新密码', type: 'password', required: true },
         { key: 'pwd2', label: en ? 'Confirm new password' : '确认新密码', type: 'password', required: true }
-    ], vals => {
-        if (vals.old !== u.password) { toast(en ? 'Current password is incorrect' : '当前密码不正确'); return false; }
+    ], async vals => {
         if (!vals.pwd) { toast(en ? 'Enter a new password' : '请填写新密码'); return false; }
         if (vals.pwd !== vals.pwd2) { toast(en ? 'Passwords do not match' : '两次输入不一致'); return false; }
-        Store.update(s.role, s.id, { password: vals.pwd });
+        const res = await Cloud.changePassword(vals.old, vals.pwd);
+        if (!res.ok) { toast(res.error === 'invalid credentials'
+            ? (en ? 'Current password is incorrect' : '当前密码不正确')
+            : (res.error || (en ? 'Failed to change password' : '修改失败'))); return false; }
         toast(en ? 'Password updated' : '密码已修改，下次登录生效');
         renderSystemSettings();
         return true;
