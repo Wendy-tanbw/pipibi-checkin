@@ -3283,6 +3283,11 @@ const Cloud = {
         try { this.cfg = JSON.parse(localStorage.getItem(this.CFG_KEY) || 'null'); } catch (e) { this.cfg = null; }
         try { this.apiBase = String(localStorage.getItem(this.API_BASE_KEY) || '').trim().replace(/\/+$/, ''); }
         catch (e) { this.apiBase = ''; }
+        /* 直接双击/预览 index.html 时是 file:// 协议，相对路径 /api/* 无法解析。
+           自动指向本机后端，保证本地文件预览也能登录；已手动配置则优先用配置。 */
+        if (!this.apiBase && (location.protocol === 'file:' || /^https?:/.test(location.protocol) === false)) {
+            this.apiBase = 'http://127.0.0.1:8000';
+        }
         return this.cfg;
     },
     saveApiBase(base) {
