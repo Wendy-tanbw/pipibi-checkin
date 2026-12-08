@@ -3252,9 +3252,11 @@ function merge3(base, local, remote) {
 const Cloud = {
     ENABLED: true,                    // 本版本固定走云端
     TOKEN_KEY: 'pipibi_cloud_token',
-    CFG_KEY: 'pipibi_supabase_cfg',   // Supabase 连接配置（URL + publishable key）
+    CFG_KEY: 'pipibi_supabase_cfg',   // 旧版 Supabase 直连配置（已停用，仅用于提示迁移）
+    API_BASE_KEY: 'pipibi_api_base',  // 后端地址：留空表示与页面同源；跨域名时填 https://xxx
     token: null,
-    cfg: null,                        // { url, key }
+    cfg: null,                        // 旧版 { url, key }，不再用于数据访问
+    apiBase: '',
     lastSync: 0,
     syncing: false,
     pushPending: false,
@@ -3274,14 +3276,21 @@ const Cloud = {
             return (o && o.db && typeof o.db === 'object') ? o : null;
         } catch (e) { return null; }
     },
-    /* mode: 'supabase' 直连 Supabase（公网静态版） / 'local' 走本机 server.py */
-    mode() { return (this.cfg && this.cfg.url && this.cfg.key) ? 'supabase' : 'local'; },
-    ready() { return this.mode() === 'supabase' || !!this.token; },
+    /* 安全改造：不再允许浏览器直连数据库。所有数据一律经服务端鉴权后访问。 */
+    mode() { return 'server'; },
+    ready() { return !!this.token; },
     loadCfg() {
         try { this.cfg = JSON.parse(localStorage.getItem(this.CFG_KEY) || 'null'); } catch (e) { this.cfg = null; }
-        if (this.cfg && this.cfg.url) this.cfg.url = String(this.cfg.url).trim().replace(/\/+$/, '');
-        if (this.cfg && this.cfg.key) this.cfg.key = String(this.cfg.key).trim();
+        try { this.apiBase = String(localStorage.getItem(this.API_BASE_KEY) || '').trim().replace(/\/+$/, ''); }
+        catch (e) { this.apiBase = ''; }
         return this.cfg;
+    },
+    saveApiBase(base) {
+        this.apiBase = String(base || '').trim().replace(/\/+$/, '');
+        try {
+            if (this.apiBase) localStorage.setItem(this.API_BASE_KEY, this.apiBase);
+            else localStorage.removeItem(this.API_BASE_KEY);
+        } catch (e) {}
     },
     saveCfg(url, key) {
         this.cfg = { url: String(url || '').trim().replace(/\/+$/, ''), key: String(key || '').trim() };
@@ -3298,76 +3307,54 @@ const Cloud = {
     },
     async init() {
         this.loadCfg();
-        if (this.mode() === 'supabase') return await this.ping();
         try { this.token = localStorage.getItem(this.TOKEN_KEY) || null; } catch (e) {}
         if (this.token) {
             const ok = await this.ping();
             if (ok) return true;
             this.token = null;
+            try { localStorage.removeItem(this.TOKEN_KEY); } catch (e) {}
         }
         return false;
     },
     async ping() {
         this.lastError = '';
-        if (this.mode() === 'supabase') {
-            try {
-                const r = await fetch(this.cfg.url + '/rest/v1/pipi_state?select=id&limit=1', { headers: this.sbHeaders(false) });
-                if (r.ok) return true;
-                let detail = '';
-                try { const j = await r.json(); detail = j && (j.message || j.error || j.msg); } catch (e) {}
-                this.lastError = 'HTTP ' + r.status + (detail ? ' · ' + detail : '');
-                return false;
-            } catch (e) {
-                this.lastError = (e && e.message) ? e.message : '网络不可达（国内访问 supabase.co 可能受限）';
-                return false;
-            }
-        }
         if (!this.token) return false;
         try {
-            const r = await fetch('/api/ping?token=' + encodeURIComponent(this.token));
+            const r = await fetch(this.api('/api/ping'));
             const j = await r.json();
             return !!(j && j.ok);
-        } catch (e) { return false; }
+        } catch (e) {
+            this.lastError = (e && e.message) ? e.message : '无法连接服务器';
+            return false;
+        }
     },
-    async login(password) {
-        if (this.mode() === 'supabase') return { ok: true };  // 直连模式无需后端密码
+    async login(account, password) {
         try {
-            const r = await fetch('/api/login', {
+            const r = await fetch(this.apiBase + '/api/login', {
                 method: 'POST', headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ password })
+                body: JSON.stringify({ account, password })
             });
             const j = await r.json();
             if (j && j.ok && j.token) {
                 this.token = j.token;
                 try { localStorage.setItem(this.TOKEN_KEY, this.token); } catch (e) {}
-                return { ok: true };
+                return { ok: true, role: j.role, user: j.user || {} };
             }
-            return { ok: false, error: (j && j.error) || '登录失败' };
-        } catch (e) { return { ok: false, error: '无法连接服务器' }; }
+            return { ok: false, error: (j && j.error) || '账号或密码错误' };
+        } catch (e) { return { ok: false, error: '无法连接服务器，请检查后端地址' }; }
     },
     logout() {
+        const t = this.token;
         this.token = null;
         try { localStorage.removeItem(this.TOKEN_KEY); } catch (e) {}
+        if (t) {
+            try { fetch(this.api('/api/logout'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }); }
+            catch (e) {}
+        }
     },
-    api(path) { return path + (path.indexOf('?') >= 0 ? '&' : '?') + 'token=' + encodeURIComponent(this.token || ''); },
+    api(path) { return this.apiBase + path + (path.indexOf('?') >= 0 ? '&' : '?') + 'token=' + encodeURIComponent(this.token || ''); },
     /* 拉取远端快照：返回 { db, ts }，ts 用于条件更新（CAS） */
     async pullRaw() {
-        if (this.mode() === 'supabase') {
-            /* Supabase 直连：pipi_state 表单行存整个 db 快照，无需拆表转换 */
-            try {
-                const r = await fetch(this.cfg.url + '/rest/v1/pipi_state?select=data,updated_at&id=eq.1', { headers: this.sbHeaders(false) });
-                if (!r.ok) return null;
-                const rows = await r.json();
-                if (!Array.isArray(rows) || !rows.length) return null;   // 空表：由调用方决定是否首次上传
-                const d = rows[0].data;
-                /* 必须是有效快照（含 students/classes 数组）才算有数据；空 {} 视为未初始化 */
-                if (!d || typeof d !== 'object' || !Array.isArray(d.students) || !Array.isArray(d.classes)) return null;
-                const db = Object.assign({}, d, { session: null });
-                if (!db.settings || typeof db.settings !== 'object') db.settings = { referralGiftPer: 2 };
-                this.lastSync = rows[0].updated_at || Date.now();
-                return { db: db, ts: Number(rows[0].updated_at) || 0 };
-            } catch (e) { return null; }
-        }
         if (!this.token) return null;
         try {
             const r = await fetch(this.api('/api/snapshot'));
@@ -3490,28 +3477,6 @@ const Cloud = {
     /* 写入远端：Supabase 用 updated_at 条件更新（CAS），成功返回写入时间戳，被抢先返回 false 让调用方重试 */
     async writeRemote(db, expectedTs) {
         const now = Date.now();
-        if (this.mode() === 'supabase') {
-            const payload = { data: db, updated_at: now };
-            if (expectedTs == null) {
-                /* 表里还没有行：直接插入（并发生成主键冲突时按失败处理，交给重试） */
-                const r = await fetch(this.cfg.url + '/rest/v1/pipi_state', {
-                    method: 'POST',
-                    headers: Object.assign(this.sbHeaders(true), { Prefer: 'return=minimal' }),
-                    body: JSON.stringify(Object.assign({ id: 1 }, payload))
-                });
-                return r.ok ? now : false;
-            }
-            const r = await fetch(this.cfg.url + '/rest/v1/pipi_state?id=eq.1&updated_at=eq.' + encodeURIComponent(String(expectedTs)), {
-                method: 'PATCH',
-                headers: Object.assign(this.sbHeaders(true), { Prefer: 'return=representation' }),
-                body: JSON.stringify(payload)
-            });
-            if (!r.ok) return false;
-            let rows = null;
-            try { rows = await r.json(); } catch (e) {}
-            /* 条件不匹配时 Supabase 返回空数组：说明别人刚写过，需要重新合并 */
-            return (Array.isArray(rows) && rows.length > 0) ? now : false;
-        }
         if (!this.token) return false;
         const users = [].concat(
             (db.admins || []).map(u => Object.assign({}, u, { role: 'admin' })),
@@ -3588,15 +3553,13 @@ const Cloud = {
             }
         }
     },
-    /* 定时轮询：拉远端后三方合并（不再整库替换，保留本机未上传的改动） */
+    /* 定时轮询：服务端按角色过滤后的快照为权威，避免本地残留越权数据 */
     async poll() {
         if (!this.ready() || this.syncing) return;
         const snap = await this.pullRaw();
         if (!snap) return;
         if (snap.ts && snap.ts === this.baseTs) return;   // 云端没变化，不做无谓重绘
-        this.mergeInto(snap.db);
-        this.base = _cloneJSON(snap.db);
-        this.baseTs = snap.ts;
+        this.adoptSnapshot(snap, true);
     }
 };
 
@@ -4254,17 +4217,35 @@ function fillDemo(role) {
     $('loginPassword').value = '123456';
     detectLoginAccount();
 }
-function doLogin() {
-    const account = $('loginAccount').value;
+async function doLogin() {
+    const account = ($('loginAccount').value || '').trim();
     const pw = $('loginPassword').value;
-    const found = Store.findUserAny(account);
-    if (!found) { showLoginError('账号不存在，请检查姓名 / 账号 / 手机号'); return; }
-    if (found.user.password !== pw) { showLoginError('密码错误'); return; }
-    Store.login(found.role, found.user);
-    enterApp();
+    if (!account || !pw) { showLoginError('请输入账号和密码'); return; }
+    const btn = document.querySelector('[onclick="doLogin()"]');
+    if (btn) { btn.disabled = true; btn.textContent = '登录中…'; }
+    try {
+        /* 密码只在服务端校验：浏览器拿不到密码库，前端无法绕过 */
+        const res = await Cloud.login(account, pw);
+        if (!res || !res.ok) { showLoginError((res && res.error) || '账号或密码错误'); return; }
+        /* 登录后直接用服务端按角色过滤的快照替换本地，避免本地残留越权数据 */
+        const snap = await Cloud.pullRaw();
+        if (snap) Cloud.adoptSnapshot(snap, true);
+        let user = res.user;
+        if (!user || !user.id) {
+            const local = Store.findUserAny(account);
+            user = local ? local.user : { id: '', name: account };
+        }
+        Store.login(res.role, user);
+        enterApp();
+    } catch (e) {
+        showLoginError('登录失败：' + ((e && e.message) || '网络错误'));
+    } finally {
+        if (btn) { btn.disabled = false; btn.textContent = '登录'; }
+    }
 }
 function showLoginError(msg) { $('loginError').textContent = msg; $('loginError').classList.remove('hidden'); }
 function logout() {
+    Cloud.logout();
     Store.logout();
     $('app').classList.add('hidden');
     $('teacherApp').classList.add('hidden');
@@ -8631,13 +8612,12 @@ function importBackup(event) {
     };
     reader.readAsText(file, 'utf-8');
 }
-/* ---------- 云端同步设置（Supabase 直连 / 本机后端） ---------- */
+/* ---------- 云端同步设置（统一走后端鉴权，不再直连数据库） ---------- */
 function cloudStateText() {
     const en = I18n.lang === 'en';
     let base;
-    if (Cloud.mode() === 'supabase') base = en ? 'Cloud: Supabase connected · auto sync across devices' : '云端：Supabase 已连接 · 多设备自动同步';
-    else if (Cloud.token) base = en ? 'Cloud: local server connected' : '云端：本机服务已连接';
-    else return en ? 'Cloud: off · data stays on this device only' : '云端：未配置 · 数据只存本机浏览器';
+    if (Cloud.token) base = en ? 'Cloud: connected via server' : '云端：已通过服务端连接 · 多设备自动同步';
+    else return en ? 'Cloud: not logged in' : '云端：未登录 · 请先登录后再同步';
     const bits = [base];
     if (Cloud.lastSync) {
         const d = new Date(Cloud.lastSync);
@@ -8652,74 +8632,52 @@ function updateCloudStatus() {
 }
 function openCloudConfig() {
     const en = I18n.lang === 'en';
-    const c = Cloud.cfg || {};
     const root = $('modalRoot'); if (!root) return;
     const hintDefault = en
-        ? 'Copy both values from Supabase → Project Settings → API. Saving keeps them on this device even if the connection fails.'
-        : '在 Supabase → Project Settings → API 复制这两个值。保存后即使暂时连不上，配置也会留在本机，稍后自动重试。';
+        ? 'Leave empty when the backend is served from the same domain. Data is only accessible after login; the server verifies identity and role.'
+        : '后端与页面同域名时留空即可。所有数据必须先登录才能访问，身份与角色由服务端校验，浏览器不再持有数据库密钥。';
     root.innerHTML = '<div class="modal-mask"><div class="modal">'
         + '<div class="modal-title">' + (en ? 'Cloud sync settings' : '云端同步设置') + '</div>'
         + '<div class="cloud-state" id="cloudCfgState">' + escapeHtml(cloudStateText()) + '</div>'
-        + '<div class="input-group"><label class="input-label">' + (en ? 'Supabase Project URL' : 'Supabase 项目地址') + ' *</label>'
-        + '<input class="input-box" id="cloudUrl" value="' + escapeHtml(c.url || '') + '" placeholder="https://xxxx.supabase.co" autocomplete="off" spellcheck="false"></div>'
-        + '<div class="input-group"><label class="input-label">' + (en ? 'Publishable key' : '公开密钥（publishable key）') + ' *</label>'
-        + '<input class="input-box" id="cloudKey" value="' + escapeHtml(c.key || '') + '" placeholder="sb_publishable_... 或 eyJ..." autocomplete="off" spellcheck="false"></div>'
+        + '<div class="input-group"><label class="input-label">' + (en ? 'Backend URL' : '后端服务地址') + '</label>'
+        + '<input class="input-box" id="cloudApiBase" value="' + escapeHtml(Cloud.apiBase || '') + '" placeholder="https://api.example.com  （同域名留空）" autocomplete="off" spellcheck="false"></div>'
         + '<div class="cloud-msg" id="cloudCfgMsg">' + escapeHtml(hintDefault) + '</div>'
-        + (c.url ? '<button type="button" class="cloud-disconnect" id="cloudDisconnect">' + (en ? 'Disconnect cloud' : '断开云端连接') + '</button>' : '')
         + '<div class="modal-actions"><button class="modal-cancel" id="mCancel">' + (en ? 'Close' : '关闭') + '</button>'
         + '<button class="modal-ok" id="mOk">' + (en ? 'Save' : '保存') + '</button></div>'
         + '</div></div>';
     const msg = (text, kind) => { const el = $('cloudCfgMsg'); if (!el) return; el.textContent = text; el.className = 'cloud-msg' + (kind ? ' ' + kind : ''); };
     $('mCancel').onclick = () => { root.innerHTML = ''; };
-    const dc = $('cloudDisconnect');
-    if (dc) dc.onclick = () => { root.innerHTML = ''; disconnectCloud(); };
     $('mOk').onclick = async () => {
-        const url = String(($('cloudUrl') || {}).value || '').trim().replace(/\/+$/, '');
-        const key = String(($('cloudKey') || {}).value || '').trim();
-        if (!url || !key) { msg(en ? 'Project URL and key are both required.' : '项目地址和密钥都要填写。', 'err'); return; }
-        if (!/^https:\/\//i.test(url)) { msg(en ? 'URL must start with https://' : '地址必须以 https:// 开头。', 'err'); return; }
-        /* 先落盘：连不上也不丢配置，避免「保存后什么都没留下」 */
-        Cloud.saveCfg(url, key);
+        const base = String(($('cloudApiBase') || {}).value || '').trim().replace(/\/+$/, '');
+        if (base && !/^https:\/\//i.test(base)) { msg(en ? 'URL must start with https://' : '地址必须以 https:// 开头。', 'err'); return; }
+        Cloud.saveApiBase(base);
         updateCloudStatus();
+        if (!Cloud.token) {
+            msg(en ? 'Saved. Please log in again to connect.' : '已保存，请重新登录以连接服务端。', 'ok');
+            return;
+        }
         msg(en ? 'Saved. Testing connection...' : '已保存，正在测试连接...');
         const btn = $('mOk'); if (btn) { btn.disabled = true; btn.textContent = en ? 'Testing...' : '测试中...'; }
         const ok = await Cloud.ping();
         if (!ok) {
             if (btn) { btn.disabled = false; btn.textContent = en ? 'Save' : '保存'; }
-            const why = Cloud.lastError || (en ? 'unknown' : '未知原因');
-            msg((en ? 'Saved on this device, but cannot connect: ' : '已保存在本机，但暂时连不上：') + why
-                + (en ? '\nIt retries automatically. Check the URL/key and whether the table script has run.'
-                      : '\n会自动重试。请检查地址、密钥，以及建表脚本是否执行过。'), 'err');
+            msg((en ? 'Cannot connect: ' : '暂时连不上：') + (Cloud.lastError || '未知原因'), 'err');
             const st = $('cloudCfgState'); if (st) st.textContent = cloudStateText();
             updateCloudStatus();
             return;
         }
         const snap = await Cloud.pullRaw();
-        if (!snap) {
-            await Cloud.push();
-            toast(en ? 'Connected. Local data uploaded as the first snapshot' : '已连接，本机数据已上传为第一份快照');
-        } else {
-            /* 连接云端属于「首次/重新接入」：按并集合并（base 置空），
-               绝不因为本机缺某条就当成删除，把云端数据抹掉 */
-            Cloud.base = null;
-            Cloud.baseTs = 0;
-            Cloud.mergeInto(snap.db);
-            Cloud.base = _cloneJSON(snap.db);
-            Cloud.baseTs = snap.ts;
-            Cloud.saveBase(Cloud.base, Cloud.baseTs);
-            Store.save();
-            if (typeof refreshCurrentView === 'function') refreshCurrentView();
-            toast(en ? 'Connected. Cloud data merged' : '已连接，已与云端数据合并');
-        }
+        if (snap) Cloud.adoptSnapshot(snap, false);
         root.innerHTML = '';
         updateCloudStatus();
         updateBackupInfo();
+        toast(en ? 'Connected via server' : '已通过服务端连接');
     };
 }
 /* 手动把本机数据作为权威版本推送到云端（覆盖云端快照） */
 function uploadLocalToCloud() {
     const en = I18n.lang === 'en';
-    if (Cloud.mode() !== 'supabase') { openCloudConfig(); return; }
+    if (!Cloud.token) { openCloudConfig(); return; }
     const counts = { c: (Store.db.classes || []).length, s: (Store.db.students || []).length, r: (Store.db.records || []).length };
     confirmModal(en ? 'Merge to cloud' : '合并到云端',
         (en ? 'Merge this device data into the cloud. Existing records are kept, not overwritten. ' : '把本机数据合并到云端，云端已有记录会保留，不会被覆盖。')
@@ -8736,9 +8694,11 @@ function uploadLocalToCloud() {
 function disconnectCloud() {
     const en = I18n.lang === 'en';
     confirmModal(en ? 'Disconnect cloud' : '断开云端', en ? 'After disconnecting, data stays on this device only. Cloud data is not deleted. Continue?' : '断开后数据只保存在本机浏览器，云端数据不会删除。确定继续吗？', () => {
-        Cloud.clearCfg();
+        Cloud.logout();
+        Store.logout();
         updateCloudStatus();
         toast(en ? 'Disconnected' : '已断开云端');
+        setTimeout(() => location.reload(), 600);
     }, true);
 }
 
@@ -9013,54 +8973,41 @@ function bootApp() {
         setInterval(() => Cloud.poll(), 15000);
     }
 }
-/* 一键配置：从 URL 参数读取云端设置，读后立即清除参数避免留在地址栏 */
-function consumeCloudConfigFromUrl() {
+/* 从 URL 参数读取后端地址：?api_base=https://xxx ，读后立即清除避免留在地址栏 */
+function consumeServerConfigFromUrl() {
     try {
         const u = new URL(window.location.href);
-        const url = u.searchParams.get('sb_url');
-        const key = u.searchParams.get('sb_key');
-        if (!url || !key) return false;
+        const base = u.searchParams.get('api_base');
+        if (!base) return false;
+        u.searchParams.delete('api_base');
         u.searchParams.delete('sb_url');
         u.searchParams.delete('sb_key');
         window.history.replaceState(null, '', u.toString());
-        Cloud.saveCfg(url, key);
+        Cloud.saveApiBase(base);
         return true;
     } catch (e) { return false; }
 }
-/* 启动：无需统一访问密码，打开即用 */
+/* 启动：必须先登录。任何数据访问都经服务端鉴权，浏览器不再持有数据库密钥 */
 async function bootstrap() {
     /* 本机是否已有数据：新设备直接采用云端数据；老设备走三方合并，避免把演示数据并进真实数据 */
     let hadLocal = false;
     try { hadLocal = !!localStorage.getItem(Store.KEY); } catch (e) {}
     Store.init();
-    consumeCloudConfigFromUrl();
+    consumeServerConfigFromUrl();
     Cloud.loadCfg();
     if (!Cloud.ENABLED) { bootApp(); return; }
-    try {
-        if (Cloud.mode() === 'supabase') {
-            /* Supabase 直连：有数据就合并（新设备直接采用），空表则把本机数据作为初始快照上传 */
-            if (await Cloud.ping()) {
-                const snap = await Cloud.pullRaw();
-                if (snap) {
-                    Cloud.adoptSnapshot(snap, !hadLocal);
-                } else await Cloud.push();
-            } else {
-                /* 云端连不上：数据先存本机，恢复后会自动合并，但必须让老师知道现在不是共享状态 */
-                setTimeout(() => toast(I18n.lang === 'en'
-                    ? 'Cloud unreachable. Changes are saved on this device and will merge when it reconnects.'
-                    : '云端暂时连不上，改动先存本机，恢复后会自动合并同步'), 600);
-            }
-        } else {
-            // 本机后端：自动静默建立云会话（不再向用户索要访问密码）
-            const res = await Cloud.login('');
-            if (res && res.ok) {
-                const snap = await Cloud.pullRaw();
-                if (snap) {
-                    Cloud.adoptSnapshot(snap, !hadLocal);
-                }
-            }
-        }
-    } catch (e) {}
+    /* 已有会话令牌：校验通过才恢复数据；否则一律回到登录页 */
+    if (await Cloud.init()) {
+        try {
+            const snap = await Cloud.pullRaw();
+            if (snap) Cloud.adoptSnapshot(snap, true);   // 服务端权威：按角色过滤后整体采用
+        } catch (e) {}
+    } else if (Cloud.cfg && Cloud.cfg.url) {
+        /* 旧版直连配置仍在本机：提示已停用，并清掉可读写全库的密钥 */
+        const hadSbCfg = !!Cloud.cfg.key;
+        Cloud.clearCfg();
+        if (hadSbCfg) setTimeout(() => toast('旧的云端直连配置已停用并清除。请联系管理员改用后端地址与账号密码登录。'), 800);
+    }
     /* 云端数据已合并进来：这里只补字段结构，不重放本地迁移 */
     Store.init({ shapeOnly: true });
     bootApp();   // 轮询定时器在 bootApp 内统一注册，避免重复注册

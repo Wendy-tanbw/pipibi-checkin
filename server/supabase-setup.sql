@@ -1,54 +1,64 @@
 -- ============================================================
--- pipibi 签到系统 · Supabase 建表脚本（多端共享版）
--- 用法：在 Supabase 控制台左侧 SQL Editor → New query → 粘贴全部内容 → Run
--- 只需执行一次。执行后回到应用「管理 → 系统维护 → 云端同步设置」
--- 填入 Project URL 和 publishable key 即可。
+-- pipibi 签到系统 · Supabase 建表脚本（服务端专用版）
+-- 用法：Supabase 控制台 SQL Editor → New query → 全部粘贴 → Run
+--
+-- 安全模型（2026-12-08 起）：
+--   * 浏览器绝不接触 Supabase URL / key
+--   * 只有后端 server.py 用 service_role key 读写本表
+--   * RLS 开启后不创建任何 anon / authenticated 策略，匿名访问一律拒绝
+--   * service_role 绕过 RLS，因此后端密钥必须只存在服务端环境变量里
 -- ============================================================
 
--- 单表存放整个应用数据快照（jsonb），无需拆表，业务代码零改动
 create table if not exists public.pipi_state (
   id bigint primary key default 1,
   data jsonb not null default '{}'::jsonb,
   updated_at bigint not null default 0
 );
 
--- 插入初始行；已有则不动
 insert into public.pipi_state (id, data, updated_at)
 values (1, '{}'::jsonb, 0)
 on conflict (id) do nothing;
 
--- 开启行级安全
 alter table public.pipi_state enable row level security;
 
--- ------------------------------------------------------------
--- 方案 A（默认，最省事）：允许匿名读写
--- 应用使用 publishable/anon key。多端同时写入靠客户端
--- 「三方合并 + updated_at 条件更新」保证不互相覆盖。
--- 注意：拿到 URL + key 的人可以读写这份数据，链接不要公开发布。
--- ------------------------------------------------------------
+-- 关键：删除历史上允许匿名读写的策略（这两条正是本次泄露的根源）
 drop policy if exists "pipi_anon_all" on public.pipi_state;
-create policy "pipi_anon_all"
-  on public.pipi_state for all
-  to anon, authenticated
-  using (true)
-  with check (true);
+drop policy if exists "pipi_secret_guard" on public.pipi_state;
+drop policy if exists "pipi_anon_read" on public.pipi_state;
 
--- ------------------------------------------------------------
--- 方案 B（可选，更安全）：加一道口令
--- 如果担心链接外流，执行下面这段，把 YOUR_SECRET 换成自己的口令，
--- 并在应用「云端同步设置」里填写同一个口令。
--- 启用后必须删掉方案 A 的策略，否则口令不生效。
--- ------------------------------------------------------------
+-- 不创建任何 anon / authenticated 策略 —— RLS 开启且无策略即默认拒绝。
+-- 后端使用 service_role key，它不受 RLS 限制，可正常读写。
+
+-- 撤销匿名/登录角色的表权限（service_role 属于 service_role，不受影响）
+revoke all on public.pipi_state from anon, authenticated;
+grant select, insert, update, delete on public.pipi_state to service_role;
+
+-- 如果之前 grant 过 anon，上面 revoke 已收回；再显式确认无残留授权
+-- （在 Supabase 中 anon/authenticated 默认通过 public schema 授权，RLS 才是最后防线）
+
+-- 验证：执行下面这句应返回策略列表为空
+-- select policyname, roles from pg_policies where schemaname='public' and tablename='pipi_state';
+
+-- ============================================================
+-- 服务端使用方式（server.py 环境变量）
+--   SUPABASE_URL=https://<project>.supabase.co
+--   SUPABASE_SERVICE_KEY=<service_role key>   ← 绝不能下发到浏览器
+-- 后端保存快照时使用 updated_at 条件更新实现 CAS：
+--   PATCH /rest/v1/pipi_state?id=eq.1&updated_at=eq.<ts>
+-- ============================================================
+
+-- ============================================================
+-- 线上紧急止血（在 Supabase SQL Editor 立即执行）
+-- 目的：让已泄露的 publishable key 立刻失效，阻止继续读取/篡改
+-- ============================================================
+-- alter table public.pipi_state enable row level security;
 -- drop policy if exists "pipi_anon_all" on public.pipi_state;
--- drop policy if exists "pipi_secret_guard" on public.pipi_state;
--- create policy "pipi_secret_guard"
---   on public.pipi_state for all
---   to anon, authenticated
---   using (coalesce(current_setting('request.headers', true)::json ->> 'x-app-secret', '') = 'YOUR_SECRET')
---   with check (coalesce(current_setting('request.headers', true)::json ->> 'x-app-secret', '') = 'YOUR_SECRET');
-
--- Grant 必要权限（ Supabase 默认已给 anon，这里显式确保）
-grant select, insert, update, delete on public.pipi_state to anon, authenticated;
-
--- 验证：执行下面这句应返回一行 id=1
--- select id, updated_at, jsonb_array_length(coalesce(data->'students','[]'::jsonb)) as students from public.pipi_state;
+-- revoke all on public.pipi_state from anon, authenticated;
+--
+-- 然后到 Project Settings → API 轮换 / 重置 publishable key 与 service_role key。
+-- 旧 key 已经出现在对话记录和多台设备，即使收紧策略也必须轮换。
+--
+-- 数据处置：快照中含明文密码与学生手机号，按已泄露处理。
+--   1) 通知相关老师与学生修改密码；
+--   2) 密码已在服务端改为 PBKDF2 哈希，首次登录成功即自动升级；
+--   3) 手机号属于个人信息，确认是否有对外披露的必要。

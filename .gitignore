@@ -21,6 +21,7 @@ __pycache__/
 
 # 测试与临时产物
 _testrun/
+_sectest/
 _check.js
 _chk*.js
 *.bak
